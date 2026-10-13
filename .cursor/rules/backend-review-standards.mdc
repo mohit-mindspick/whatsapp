@@ -1,0 +1,112 @@
+---
+description: Review-derived backend standards for AssetNeuron Java services. Patterns that reviewers repeatedly raise in pull requests. Apply when planning, writing or reviewing any backend change.
+alwaysApply: true
+---
+
+# Backend Review Standards
+
+These rules come from recurring pull-request review comments in the identity, workorder and asset services. Follow the **rule**, not nearby legacy code. Do not fix legacy violations outside the scope of the task.
+
+Helpers differ per service (the `common` package is copied per repository, not shared). Before using a helper named below, confirm it exists in the repository you are working in; otherwise use that repository's equivalent.
+
+## 0. Scope discipline
+
+This is the most frequent review comment ("why is this needed?").
+
+- Implement what the requirement or approved plan states. Do not add fields, parameters, endpoints, DTOs, enums, helper classes or validations it does not require.
+- Do not repeat a check that is already performed in another layer or service.
+- Do not assign values that are already the default (`null`, `0`, `false`).
+- Remove anything you added and ended up not using.
+- If something extra seems necessary, list it as a proposed addition in the plan or PR description. Do not add it silently.
+
+## 1. Controllers and API
+
+- Base path `/api/v1/...`; return `ResponseEntity<ApiResponse<T>>`. Paged results are `ApiResponse<Page<YourDto>>`; do not create custom page DTOs.
+- No `try/catch` in controllers. Throw from the service and let `GlobalExceptionHandler` map it.
+- No success-message strings and no `*_SUCCESSFUL` response codes.
+- Inject headers with their real types: `@RequestHeader("X-Tenant-Id") UUID tenantId`, `@RequestHeader(value = "X-AUTHORIZED-SITE-IDS", required = false) List<UUID> authorizedSiteIds`. No `UUID.fromString(...)` in controllers.
+- JSON properties are camelCase. Do not add `@JsonProperty` with snake_case names.
+- Create and update are separate endpoints. Update takes the id explicitly and must not change status.
+- Lookup and configuration entities are activated/deactivated, not deleted: `.../{id}/activate`, `.../{id}/deactivate`. A new entity cannot be created inactive.
+- Every secured endpoint carries `@PreAuthorize` in the form already used in the repository, and its permission is seeded by a Liquibase changeset in the same change.
+- Name classes and endpoints for what they actually own (`WorkOrderAssetDowntimeService`, not `AssetDowntimeService`).
+
+## 2. Errors
+
+- Client-facing messages are `ResponseCodes` names with the `ERR_` prefix. No sentences, no `ex.getMessage()`.
+- Reuse `BadRequest`, `IllegalArgumentException(ResponseCodes.X.name())` or `BusinessException`. Do not add an exception class or error enum for a single module.
+- Validate in the service and throw. Controllers do not build error responses.
+
+## 3. DTOs and models
+
+- Entities never reference DTOs. Services return DTOs, not entities.
+- Follow the DTO suffix used by neighbouring classes in the same package (`DTO` or `Dto`).
+- Keep acronym casing consistent in class and variable names (`OEE`, not `Oee`).
+- Do not store denormalized names that can change (team name, asset name). Store the id and resolve the name when reading.
+- Collections of ids are `List<UUID>`, not `List<String>`.
+- Do not create a new package for a new feature. Use the existing `controller`, `service`, `repository`, `dto` and `model` packages.
+
+## 4. Services and persistence
+
+- Do not call `save()` on an entity already loaded in the current transaction; dirty checking persists it. Call `save()` for new entities.
+- Never delete all children and recreate them. Load existing rows, update matches, add new ones, remove those no longer present.
+- No database calls inside loops. Collect ids, fetch once, build a `Map`.
+- Prefer `exists` or targeted queries over `join fetch`. Use an update query to bulk-archive rather than loading entities.
+- Use repositories and `Specification` for the service's own tables. Raw SQL/JDBC is acceptable only for read access to tables owned by another service; add a comment saying so.
+- Split large methods into named private methods. Do not append unrelated logic to very large services (for example `WorkOrderService`); create a focused service.
+- Utility classes do not call other services or the database. Pass data in.
+- Send notifications and events after the main work has completed successfully.
+- Closed/modifiable work-order checks use the shared method (status `isCompleted` flag plus `CANCELLED` and `ARCHIVED`), never a hardcoded status list.
+
+## 5. Tenancy, site access and authorization
+
+- The tenant comes from `X-Tenant-Id`, never from the request body. Finders are tenant-scoped. Documented exceptions: i18n lookups by `entityId` and username lookups.
+- Site access: compare the record's site (child records inherit it from the parent asset) with `authorizedSiteIds` using the helper already present in the repository. Do not re-validate tenant where filters already scope it.
+- A request that contains `siteId` must be checked against `authorizedSiteIds`.
+- Verify related entities are not deleted or archived and belong together (for example asset, team and assignee).
+- Tenant-specific data such as company name or logo comes from the tenant record, not from properties.
+
+## 6. Localization
+
+- Translatable text lives in `<entity>_i18n`. Annotate DTOs with the repository's localized-field annotation instead of fetching translations by hand.
+- **Create** writes the default locale (`I18nConstants.DEFAULT_LOCALE`). **Update** uses the locale cookie with the default as fallback.
+- Use the base i18n repository's `saveFieldTranslation`. Do not add wrapper methods that only forward to it.
+- A new entity with translatable text needs its `_i18n` entity, repository and service.
+
+## 7. Constants and enums
+
+- No literals for statuses, sources, types, categories, system user names or notification categories. Use an enum or constant.
+- Closed value sets exposed through the API are enums, not strings.
+- Name a new constants class for what it holds.
+
+## 8. Database (summary; see `db-migration.mdc`)
+
+- Indexes and constraints are created only in Liquibase changesets, never with `@Index` on the entity.
+- Index foreign keys and frequently filtered columns; add unique constraints for natural keys.
+- Do not add changesets for tables owned by another service.
+- Do not seed notification configurations or templates that are created through the API.
+- Use an existing database view before writing a recursive backfill.
+- Properties common to all profiles go in `application.properties`. Environment-specific enablement (for example SQS or Kafka consumers) goes only in the `aws-dev` and `aws-prod` profiles.
+
+## 9. Input safety and correctness
+
+- Sanitize every user free-text field with `HtmlSanitizeUtil` before persistence (see `backend-standards.mdc`).
+- Compare like with like (`validFrom` with `validFrom`), and test date-range comparisons at the boundaries.
+- For every new branch ask: what if the value is null, not found, already processed, in the wrong status, or belongs to another tenant or site? Handle it explicitly.
+
+## 10. Tests
+
+- JUnit 5, Mockito (`@ExtendWith(MockitoExtension.class)`, `@Mock`, `@InjectMocks`) and AssertJ. Mirror the main package tree under `src/test/java`.
+- Service tests: mock collaborators, assert behaviour, `verify(...)` side effects, cover each branch and each `ResponseCodes` error path.
+- Controller tests: mock the service; assert status, the `ApiResponse` envelope, validation failures and authorization.
+- Repository tests use the repository's H2 test configuration. H2 tests do **not** execute Liquibase, so state in the PR that migrations were not executed.
+- Add a test for every free-text field showing HTML is stripped, and for every activate/deactivate or update-must-not-change-status behaviour.
+- New modules: aim for at least 95% coverage on new and changed code; the Gradle gate stays as configured.
+
+## 11. Before opening a pull request
+
+1. List each requirement or acceptance criterion with the code and test that satisfy it.
+2. List every changed file that is not in the approved plan, with a justification. Default is to revert it.
+3. Walk sections 0 to 10 against the diff.
+4. State what could not be verified locally (migration execution, Kafka/SQS, cross-service calls).
+5. The target branch is `develop`.

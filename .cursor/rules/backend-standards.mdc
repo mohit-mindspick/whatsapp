@@ -1,0 +1,105 @@
+---
+description: Spring Boot backend coding standards for constants, tests, common package boundaries, memory, SonarQube quality, and user-input HTML sanitization
+alwaysApply: true
+---
+
+# Backend Coding Standards
+
+See also: `backend-review-standards.mdc` (patterns reviewers repeatedly ask for) and `db-migration.mdc` (Liquibase and schema rules).
+
+## Constants — No Inline String Literals
+
+Do not use inline string literals for values reused or meaningful in business logic, API contracts, logging, or configuration keys. Extract them to a dedicated constants class or reuse an existing one (for example `*Constants.java` under `constant`, `util`, or `common` packages).
+
+```java
+// BAD
+if ("ACTIVE".equals(status)) { ... }
+
+// GOOD
+if (StatusConstants.ACTIVE.equals(status)) { ... }
+```
+
+Prefer constants when in doubt. One-off literals in tests are acceptable only when extraction adds no value.
+
+## Test Coverage
+
+Every new or changed production code path must have corresponding unit tests (and integration tests where the service already has them). New and changed lines must be covered, including each branch and each error path. Run the project test and JaCoCo coverage tasks before considering work complete; the `jacocoTestCoverageVerification` gate must stay green. Do not leave new methods untested, do not lower existing coverage, and do not weaken existing assertions to make a test pass.
+
+Do not write tests for trivial getters, plain DTOs or constants only to raise a number.
+
+## Common Package Boundaries
+
+Code under the `common` package (for example `*.common.*` or `com.assetneuron.common.*`) is for **cross-module, reusable building blocks** shared within or across repos.
+
+- Classes in `common` **must not** import or call classes outside `common`.
+- Domain, service, and controller code **may** depend on `common`; never the reverse.
+- Place logic in `common` only when it is genuinely cross-cutting; otherwise keep it in the appropriate domain package.
+
+## Memory Optimization
+
+Write memory-conscious code, especially on high-throughput or batch paths:
+
+- Prefer collections with known sizing; avoid unbounded in-memory accumulation.
+- Close or release resources (streams, connections, response bodies) via try-with-resources.
+- Avoid unnecessary object allocation in hot loops.
+- Prefer lazy or paginated loading over loading entire datasets into memory.
+- Be mindful of cache sizes and collection growth in long-lived beans.
+
+## SonarQube Quality
+
+Code must not introduce or leave **SonarQube smells** (bugs, vulnerabilities, code smells, duplications, cognitive complexity violations). Before finishing:
+
+- Eliminate dead code, unused imports, and duplicated blocks.
+- Keep methods focused; reduce nesting and cognitive complexity.
+- Handle exceptions explicitly; no empty catch blocks.
+- Use proper access modifiers and avoid public mutable fields.
+- Do not add new quality debt; follow existing Sonar exclusions only when already established in the project.
+
+## API Error Responses
+
+Client-facing `ApiResponse.message` (or equivalent error envelope field) **must** be a `ResponseCodes` / `ResponseCodeEnum` **name** (for example `BAD_REQUEST`, `ERR_WORKORDER_NOT_FOUND`, `INTERNAL_SERVER_ERROR`).
+
+- **Never** return `ex.getMessage()`, Spring binding prose, `"Invalid value '{value}'"`, or human sentences like `"X not found with id: {id}"` in that field.
+- `GlobalExceptionHandler` must map `MethodArgumentTypeMismatchException` (invalid UUID / param type), free-form `IllegalArgumentException`, auth failures, and generic `Exception` to ResponseCodes (`BAD_REQUEST` / `UNAUTHORIZED` / `INTERNAL_SERVER_ERROR` as appropriate). Log full detail server-side only.
+- Controllers must not catch exceptions and re-emit `e.getMessage()` into the API body; rethrow to GEH, or set `message` via ResponseCode resolution (`ERR_*` passthrough else `BAD_REQUEST` / endpoint failure code).
+- Prefer throwing `BusinessException(ResponseCodes)` or `IllegalArgumentException(ResponseCodes.XXX.name())` for new code; do not add new free-form client-facing error strings.
+
+```java
+// BAD
+catch (IllegalArgumentException e) {
+    return ResponseEntity.badRequest().body(ApiResponse.builder()
+            .success(false)
+            .message(e.getMessage())
+            .build());
+}
+
+// GOOD
+catch (IllegalArgumentException e) {
+    return ResponseEntity.badRequest().body(ApiResponse.builder()
+            .success(false)
+            .message(ResponseCodeUtil.resolve(e))
+            .build());
+}
+```
+
+## User Input HTML Sanitization
+
+Anywhere user-supplied free text is accepted for persistence (title, description, comment, notes, name, tags, work notes, and similar fields), sanitize with `HtmlSanitizeUtil` **before** storing:
+
+- Use `HtmlSanitizeUtil.strip(...)` for plain-text fields (`stripAll` / `stripJson` for lists or JSON string values).
+- **Exception:** when storing HTML **content templates** themselves, use `HtmlSanitizeUtil.allowList(...)` so intentional safe markup is kept; do **not** `strip` template bodies.
+
+```java
+// BAD - persist raw user input
+entity.setTitle(request.getTitle());
+entity.setComment(request.getContent());
+
+// GOOD - strip HTML from user free text
+entity.setTitle(HtmlSanitizeUtil.strip(request.getTitle()));
+entity.setComment(HtmlSanitizeUtil.strip(request.getContent()));
+
+// GOOD - templates keep allow-listed HTML
+template.setContent(HtmlSanitizeUtil.allowList(request.getContent()));
+```
+
+Sanitize at the service or request-mapping boundary before persistence. Do not rely on the client to send clean input.

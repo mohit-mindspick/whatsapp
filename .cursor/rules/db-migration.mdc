@@ -1,0 +1,57 @@
+---
+description: Liquibase and database schema standards for AssetNeuron backend services that share one PostgreSQL instance. Apply to any change under db/changelog and to JPA entities.
+globs: "**/db/changelog/**/*.xml,**/model/**/*.java,**/entity/**/*.java"
+alwaysApply: false
+---
+
+# Database and Liquibase Standards
+
+## Shared database
+
+All services use **one PostgreSQL instance per environment**. A schema change is a platform change.
+
+- Before renaming, dropping, retyping or narrowing a column or table, search `Backend/copilot` (catalog SQL templates), `Backend/analytics` (materialized views) and the other services for the name. They read tables directly; nothing fails to compile.
+- Prefer additive changes: a new nullable column, or `NOT NULL` with a default.
+- A new table name must not already exist in another service. Use the service's table prefix where the repository has one (for example `wo_` in workorder).
+- Never edit a changeset that has been merged to `develop`; add a new one. Never rename a merged changelog file, because the file path is part of the Liquibase identity.
+
+## Files and changesets
+
+1. Create `src/main/resources/db/changelog/NNN-kebab-description.xml`, where NNN is the highest existing number plus one.
+2. Before opening the PR, fetch `develop` and re-check NNN. Parallel branches have produced duplicate prefixes in identity, workorder and asset. Rename only your own unmerged file.
+3. Register the file at the end of `db.changelog-master.xml` using the include style already used in that file (some repositories use `relativeToChangelogFile="true"`, others a `db/changelog/...` path).
+4. Use the same XSD version as the existing changelogs.
+5. `changeSet id="NNN-<what>"`. Copy the `author` used by the latest changelog in that repository. One logical change per changeset.
+6. Every changeset has `preConditions onFail="MARK_RAN"` (`tableExists` / `columnExists`, wrapped in `not` where creating), a `<comment>`, and a `<rollback>` that reverses that changeset.
+7. Data backfills and seed data go in their own changeset, separate from DDL.
+8. Seed the permissions and features for any new secured endpoint in the same change.
+9. Do not add a changeset for a table owned by another service.
+10. Do not seed notification configurations or templates that are managed through the API.
+11. Use an existing database view in preference to a recursive backfill.
+
+## Table design
+
+- `id UUID` primary key.
+- `tenant_id UUID NOT NULL` with an `idx_<table>_tenant_id` index.
+- Audit columns: `created_at`, `updated_at` (TIMESTAMP); `created_by`, `updated_by` (VARCHAR(50)). The entity extends the service's base entity.
+- Constraint and index names: `uk_<table>_<cols>`, `fk_<table>_<ref>`, `idx_<table>_<col>`.
+- Unique constraints are scoped to the tenant: include `tenant_id`.
+- Add an index for every foreign key and every column used in frequent filters. Add a unique constraint for natural keys (for example one entry per asset and date).
+- Booleans: `BOOLEAN NOT NULL DEFAULT false`. The active flag is `is_active`. There is no soft-delete column convention; do not introduce `deleted_at`.
+- Localized text: companion `<entity>_i18n(entity_id, locale, field_name, field_value)` with a unique constraint on `(entity_id, locale, field_name)`.
+- Flexible data uses JSONB or Postgres arrays rather than new normalized tables.
+- Use conditional columns as nullable (for example a reset value that only applies when a reset flag is true).
+
+## JPA
+
+- Entities must match Liquibase exactly. Schema is owned by Liquibase; do not set or change `spring.jpa.hibernate.ddl-auto`, and do not rely on Hibernate to create or alter tables.
+- Do not declare indexes with `@Index` on entities; create them in a changeset.
+- A new entity field requires a changeset in the same change. A missing changeset passes H2 unit tests and fails against PostgreSQL.
+
+## Verification when the full stack is not available
+
+1. The XML is well-formed and every `include` path resolves.
+2. Each `rollback` reverses its own changeset.
+3. Entity field names and types match the changelog columns (state the comparison in the PR).
+4. Every `copilot`, `analytics` or other-service reference found by search is listed, or the PR states "none found" with the search terms used.
+5. The PR states: "Migration not executed against PostgreSQL; verify in dev." H2 unit tests do not execute Liquibase.
